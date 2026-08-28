@@ -445,6 +445,202 @@ ENV=production
 ENV
 }
 
+
+ecrire_scripts_sauvegarde() {
+    local repertoire="$1"
+
+    # --- Sauvegarde ------------------------------------------------------
+    cat > "$repertoire/sondyx-backup.sh" <<'BACKUP'
+#!/usr/bin/env bash
+#
+# Sauvegarde complète de Sondyx.
+#
+#   ./sondyx-backup.sh [répertoire] [--keep N]
+#
+# L'archive contient trois choses, et les trois sont nécessaires :
+#   - le dump SQL (équipements, sondes, mesures, tableaux de bord) ;
+#   - le contenu du volume des MIB importées ;
+#   - le fichier .env.
+#
+# Le .env n'est pas un détail : le dump conserve les identifiants SNMP et
+# WinRM **chiffrés**. Sans la clé Fernet du .env, une restauration rend une
+# base complète dont aucune sonde ne collecte, et dont chaque identifiant est
+# à ressaisir à la main.
+#
+set -euo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")"
+[ -f .env ] || { echo "Aucun .env ici : lancez le script depuis le répertoire d'installation." >&2; exit 1; }
+set -a
+# shellcheck disable=SC1091
+. ./.env
+set +a
+
+DESTINATION="./sauvegardes"
+GARDER=14
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --keep) GARDER="${2:-14}"; shift 2 ;;
+        *)      DESTINATION="$1"; shift ;;
+    esac
+done
+
+mkdir -p "$DESTINATION"
+HORODATAGE="$(date +%Y%m%d-%H%M%S)"
+ARCHIVE="$DESTINATION/sondyx-$HORODATAGE.tar.gz"
+
+TEMPO="$(mktemp -d)"
+chmod 700 "$TEMPO"
+trap 'rm -rf "$TEMPO"' EXIT
+
+echo "[1/4] Base de données…"
+# Format « custom » (-Fc) et non du SQL brut : c'est le seul que pg_restore
+# sait rejouer entre timescaledb_pre_restore() et post_restore(), procédure
+# qu'impose TimescaleDB. Un dump SQL rejoué avec --clean tente de supprimer
+# les objets internes de l'extension et arrête le serveur en cours de route.
+# Il est déjà compressé, d'où l'absence de gzip.
+docker compose exec -T timescaledb \
+    pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" > "$TEMPO/base.dump"
+
+echo "[2/4] MIB importées…"
+docker run --rm -v sondyx_mibs:/donnees:ro -v "$TEMPO":/sortie alpine:3 \
+    tar czf /sortie/mibs.tar.gz -C /donnees . 2>/dev/null
+
+echo "[3/4] Configuration et secrets…"
+cp .env "$TEMPO/env"
+
+{
+    echo "sondyx-sauvegarde 1"
+    echo "date=$(date -Iseconds)"
+    echo "version=${SONDYX_VERSION:-inconnue}"
+    echo "machine=$(hostname)"
+    echo "base=$(stat -c%s "$TEMPO/base.dump") octets"
+    echo "empreintes:"
+    (cd "$TEMPO" && sha256sum base.dump mibs.tar.gz env)
+} > "$TEMPO/manifeste.txt"
+
+echo "[4/4] Archive…"
+tar czf "$ARCHIVE" -C "$TEMPO" manifeste.txt base.dump mibs.tar.gz env
+# L'archive contient la clé de chiffrement et le mot de passe de la base :
+# elle est aussi sensible que le .env lui-même.
+chmod 600 "$ARCHIVE"
+
+if [ "$GARDER" -gt 0 ]; then
+    # shellcheck disable=SC2012
+    ls -1t "$DESTINATION"/sondyx-*.tar.gz 2>/dev/null | tail -n "+$((GARDER + 1))" \
+        | while read -r vieille; do rm -f "$vieille"; echo "  supprimée : $(basename "$vieille")"; done
+fi
+
+echo "Sauvegarde terminée : $ARCHIVE ($(du -h "$ARCHIVE" | cut -f1))"
+BACKUP
+
+    # --- Restauration ----------------------------------------------------
+    cat > "$repertoire/sondyx-restore.sh" <<'RESTORE'
+#!/usr/bin/env bash
+#
+# Restauration d'une sauvegarde Sondyx.
+#
+#   ./sondyx-restore.sh sauvegardes/sondyx-20260828-120000.tar.gz
+#
+# Écrase la base et les MIB actuelles. Le .env de l'archive n'est PAS remis
+# en place automatiquement : sur une machine où l'installation tourne déjà,
+# le remplacer changerait le mot de passe de la base sous les pieds de
+# PostgreSQL. Le script signale s'il diffère et laisse décider.
+#
+set -euo pipefail
+
+ARCHIVE="${1:-}"
+[ -f "$ARCHIVE" ] || { echo "Usage : $0 <archive.tar.gz>" >&2; exit 1; }
+
+cd "$(dirname "$(readlink -f "$0")")"
+set -a
+# shellcheck disable=SC1091
+. ./.env
+set +a
+
+TEMPO="$(mktemp -d)"; chmod 700 "$TEMPO"
+trap 'rm -rf "$TEMPO"' EXIT
+tar xzf "$ARCHIVE" -C "$TEMPO"
+
+echo "--- Contenu de l'archive ---"
+sed -n '1,5p' "$TEMPO/manifeste.txt"
+
+echo "--- Vérification de l'intégrité ---"
+(cd "$TEMPO" && sha256sum -c --quiet <(grep -A3 '^empreintes:' manifeste.txt | tail -n +2)) \
+    || { echo "Archive corrompue : les empreintes ne correspondent pas." >&2; exit 1; }
+echo "  empreintes correctes"
+
+# La clé Fernet doit correspondre, sinon les identifiants restaurés seront
+# illisibles. On prévient avant d'écrire, pas après.
+CLE_ARCHIVE="$(sed -n 's/^FERNET_KEY=//p' "$TEMPO/env")"
+if [ "$CLE_ARCHIVE" != "${FERNET_KEY:-}" ]; then
+    echo
+    echo "ATTENTION : la clé de chiffrement de l'archive diffère de celle en place."
+    echo "Les identifiants SNMP et WinRM restaurés seraient illisibles."
+    echo "Reprenez FERNET_KEY depuis l'archive dans votre .env avant de continuer :"
+    echo "  tar xzOf $ARCHIVE env | grep FERNET_KEY"
+    read -r -p "Continuer quand même ? (o/N) " reponse
+    [[ "$reponse" =~ ^[oOyY] ]] || exit 1
+fi
+
+echo
+read -r -p "Écraser la base et les MIB actuelles ? (o/N) " reponse
+[[ "$reponse" =~ ^[oOyY] ]] || { echo "Annulé."; exit 0; }
+
+echo "[1/5] Arrêt de l'API et du worker…"
+# La base reste debout : c'est elle qui reçoit la restauration. Les arrêter
+# libère aussi les connexions, sans quoi la base ne peut pas être recréée.
+docker compose stop api worker
+
+psql_admin() { docker compose exec -T timescaledb psql -q -U "$POSTGRES_USER" "$@"; }
+
+echo "[2/5] Recréation de la base…"
+psql_admin -d postgres -c "DROP DATABASE IF EXISTS \"$POSTGRES_DB\" WITH (FORCE)"
+psql_admin -d postgres -c "CREATE DATABASE \"$POSTGRES_DB\""
+
+echo "[3/5] Base de données…"
+# TimescaleDB impose cet encadrement : pre_restore suspend les tâches de
+# fond et les contrôles de cohérence de l'extension, post_restore les
+# rétablit. Sans lui, la restauration échoue et peut arrêter le serveur.
+psql_admin -d "$POSTGRES_DB" -c "CREATE EXTENSION IF NOT EXISTS timescaledb"
+psql_admin -d "$POSTGRES_DB" -c "SELECT timescaledb_pre_restore()"
+docker compose exec -T timescaledb \
+    pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --no-owner --no-privileges \
+    < "$TEMPO/base.dump" || echo "  (avertissements de pg_restore ignorés)"
+psql_admin -d "$POSTGRES_DB" -c "SELECT timescaledb_post_restore()"
+
+echo "[4/5] MIB importées…"
+docker run --rm -v sondyx_mibs:/donnees -v "$TEMPO":/entree alpine:3 \
+    sh -c 'rm -rf /donnees/* && tar xzf /entree/mibs.tar.gz -C /donnees'
+
+echo "[5/5] Redémarrage…"
+docker compose up -d
+echo "Restauration terminée. Vérifiez : docker compose logs -f api"
+RESTORE
+
+    chmod +x "$repertoire/sondyx-backup.sh" "$repertoire/sondyx-restore.sh"
+}
+
+planifier_sauvegarde() {
+    local repertoire="$1" heure
+    confirmer "sauvegarde_auto" "Programmer une sauvegarde quotidienne" "o" || return 0
+    heure="$(demander "sauvegarde_heure" "Heure de la sauvegarde (0-23)" "3")"
+    [[ "$heure" =~ ^[0-9]{1,2}$ ]] && [ "$heure" -lt 24 ] || heure=3
+
+    # cron plutôt qu'un timer systemd : présent sur Debian, Ubuntu et RHEL,
+    # et le fichier se lit et se retire d'un coup d'œil.
+    cat > /etc/cron.d/sondyx-backup <<CRON
+# Sauvegarde quotidienne de Sondyx — généré par install.sh
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+$((RANDOM % 60)) $heure * * * root $repertoire/sondyx-backup.sh >> $repertoire/sauvegardes/journal.log 2>&1
+CRON
+    chmod 644 /etc/cron.d/sondyx-backup
+    mkdir -p "$repertoire/sauvegardes"
+    chmod 700 "$repertoire/sauvegardes"
+    ok "Sauvegarde quotidienne programmée à ${heure}h"
+}
+
 # --------------------------------------------------------------------------
 # Déploiement
 # --------------------------------------------------------------------------
@@ -545,6 +741,7 @@ if [ "$MODE_UPDATE" = "1" ]; then
     # Le compose est régénéré : c'est lui qui porte les nouveautés de
     # déploiement d'une version à l'autre.
     ecrire_compose "$REPERTOIRE/docker-compose.yml"
+    ecrire_scripts_sauvegarde "$REPERTOIRE"
 
     cd "$REPERTOIRE"
     if [ "$MODE_LOCAL" = "1" ]; then
@@ -602,8 +799,13 @@ fi
 titre "Écriture des fichiers"
 ecrire_env "$REPERTOIRE/.env"
 ecrire_compose "$REPERTOIRE/docker-compose.yml"
+ecrire_scripts_sauvegarde "$REPERTOIRE"
 ok "$REPERTOIRE/.env (600)"
 ok "$REPERTOIRE/docker-compose.yml"
+ok "$REPERTOIRE/sondyx-backup.sh et sondyx-restore.sh"
+
+titre "Sauvegarde"
+planifier_sauvegarde "$REPERTOIRE"
 
 # --- Déploiement ----------------------------------------------------------
 titre "Déploiement"
@@ -640,7 +842,8 @@ cat <<RECAP
      bash install.sh --update        mise à jour (données conservées)
 
    Sauvegarde :
-     docker compose exec -T timescaledb pg_dump -U sondyx sondyx | gzip > sondyx-\$(date +%F).sql.gz
+     ./sondyx-backup.sh              archive complète (base + MIB + secrets)
+     ./sondyx-restore.sh <archive>   restauration
 
    Ne lancez jamais « docker compose down -v » : le -v détruit les volumes,
    donc toute la base et les MIB importées.
