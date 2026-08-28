@@ -101,6 +101,64 @@ confirmer() {
 # --------------------------------------------------------------------------
 secret_hex() { openssl rand -hex 32; }
 
+volume_donnees_existe() {
+    docker volume inspect sondyx_pgdata >/dev/null 2>&1
+}
+
+lire_secret() {
+    # lire_secret <fichier .env> <clé>
+    sed -n "s/^$2=//p" "$1" | head -1
+}
+
+reprendre_secrets_existants() {
+    # Un volume de données déjà présent impose de reprendre les secrets qui
+    # l'accompagnent :
+    #
+    # - POSTGRES_PASSWORD : PostgreSQL fixe le mot de passe à la création du
+    #   répertoire de données et ignore la variable ensuite. En générer un
+    #   nouveau rend la base inaccessible — l'API boucle sur « password
+    #   authentication failed » et l'interface répond 502.
+    # - FERNET_KEY : sans elle, tous les identifiants chiffrés en base
+    #   (communautés SNMP, mots de passe WinRM et SMTP) deviennent illisibles.
+    #
+    # Aucun des deux n'est récupérable après coup si le fichier d'origine est
+    # perdu : mieux vaut refuser d'installer que produire une base morte.
+    volume_donnees_existe || return 0
+
+    titre "Données existantes détectées"
+    alerte "Le volume « sondyx_pgdata » existe déjà sur cette machine."
+    info "Ses données ne sont lisibles qu'avec les secrets d'origine."
+
+    local defaut=""
+    for candidat in "$REPERTOIRE/.env" /opt/sondyx/.env "$SOURCES/.env"; do
+        [ -f "$candidat" ] && { defaut="$candidat"; break; }
+    done
+
+    local chemin
+    chemin="$(demander "env_existant" \
+        "Chemin du .env de l'installation d'origine" "$defaut")"
+
+    if [ -z "$chemin" ] || [ ! -f "$chemin" ]; then
+        echec "Fichier introuvable. Retrouvez le .env d'origine, ou supprimez
+   définitivement les données existantes avant de réinstaller :
+     docker volume rm sondyx_pgdata sondyx_mibs"
+    fi
+
+    local repris=""
+    for cle in POSTGRES_PASSWORD FERNET_KEY JWT_SECRET; do
+        local valeur; valeur="$(lire_secret "$chemin" "$cle")"
+        [ -z "$valeur" ] && echec "$cle absent de $chemin"
+        case "$cle" in
+            POSTGRES_PASSWORD) MDP_POSTGRES="$valeur" ;;
+            FERNET_KEY)        CLE_FERNET="$valeur" ;;
+            JWT_SECRET)        SECRET_JWT="$valeur" ;;
+        esac
+        repris="$repris $cle"
+    done
+    ok "Secrets repris de $chemin :$repris"
+    SECRETS_REPRIS=1
+}
+
 cle_fernet() {
     # Fernet exige 32 octets encodés en base64 url-safe. openssl produit du
     # base64 standard : on convertit les deux caractères qui diffèrent.
@@ -526,12 +584,19 @@ REGISTRY="$(demander "registry" "Registre des images" "$REGISTRY_DEFAUT")"
 VERSION="$(demander "version" "Version" "$VERSION_DEFAUT")"
 
 # --- Secrets --------------------------------------------------------------
-titre "Génération des secrets"
+SECRETS_REPRIS=0
 MDP_POSTGRES="$(secret_hex)"
 SECRET_JWT="$(secret_hex)"
 CLE_FERNET="$(cle_fernet)"
-ok "Mot de passe de base, secret JWT et clé de chiffrement générés"
-info "Ils ne sont jamais affichés et vivent dans $REPERTOIRE/.env (permissions 600)."
+
+# Écrase les secrets fraîchement générés si des données existent déjà.
+reprendre_secrets_existants
+
+if [ "$SECRETS_REPRIS" = "0" ]; then
+    titre "Génération des secrets"
+    ok "Mot de passe de base, secret JWT et clé de chiffrement générés"
+    info "Ils ne sont jamais affichés et vivent dans $REPERTOIRE/.env (permissions 600)."
+fi
 
 # --- Écriture -------------------------------------------------------------
 titre "Écriture des fichiers"
