@@ -121,7 +121,13 @@ verifier_prerequis() {
         *) echec "Architecture non supportée : $arch (x86_64 ou arm64 attendus)" ;;
     esac
 
-    command -v openssl >/dev/null || echec "openssl est requis et absent"
+    for outil in openssl curl sed awk df; do
+        command -v "$outil" >/dev/null || echec "$outil est requis et absent de cette machine"
+    done
+    ok "Outils système présents"
+
+    verifier_memoire
+    verifier_espace_disque
 
     if ! command -v docker >/dev/null; then
         alerte "Docker n'est pas installé."
@@ -135,9 +141,51 @@ verifier_prerequis() {
 
     docker compose version >/dev/null 2>&1 \
         || echec "Le plugin « docker compose » est absent. Installez docker-compose-plugin."
-    ok "Plugin compose présent"
+
+    # Compose v2 au minimum : le fichier généré utilise « depends_on » avec
+    # condition de bonne santé, que la v1 ignore silencieusement. L'API
+    # démarrerait alors avant la base, sans message d'erreur.
+    local version_compose majeur
+    version_compose="$(docker compose version --short 2>/dev/null | tr -d 'v')"
+    majeur="${version_compose%%.*}"
+    if [ -n "$majeur" ] && [ "$majeur" -lt 2 ] 2>/dev/null; then
+        echec "Docker Compose $version_compose est trop ancien ; la version 2 est requise."
+    fi
+    ok "Docker Compose ${version_compose:-v2}"
 
     docker info >/dev/null 2>&1 || echec "Le démon Docker ne répond pas. Est-il démarré ?"
+}
+
+verifier_memoire() {
+    # Quatre conteneurs dont une base de données : en dessous de 2 Go, la
+    # machine tiendra mais souffrira dès quelques dizaines de sondes.
+    local ko
+    ko="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+    if [ "$ko" -gt 0 ] && [ "$ko" -lt 1900000 ]; then
+        alerte "Mémoire disponible : $((ko / 1024)) Mo. 2 Go sont recommandés."
+        confirmer "memoire_faible" "Continuer quand même" "o" \
+            || echec "Installation interrompue."
+    else
+        ok "Mémoire $((ko / 1024)) Mo"
+    fi
+}
+
+verifier_espace_disque() {
+    # Les images pèsent environ 600 Mo, la base grandit ensuite. Manquer de
+    # place en cours de route laisse une installation à moitié faite, bien
+    # plus pénible qu'un refus immédiat.
+    local cible="/var/lib/docker" mo
+    [ -d "$cible" ] || cible="/var/lib"
+    mo="$(df -Pm "$cible" 2>/dev/null | awk 'NR==2 {print $4}')"
+    [ -z "$mo" ] && { alerte "Espace disque non mesurable sur $cible"; return; }
+
+    if [ "$mo" -lt 5000 ]; then
+        alerte "Espace libre sur $cible : $mo Mo. 5 Go sont recommandés."
+        confirmer "disque_faible" "Continuer quand même" "n" \
+            || echec "Libérez de la place et relancez."
+    else
+        ok "Espace disque $((mo / 1024)) Go libres"
+    fi
 }
 
 port_occupe() {
