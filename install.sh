@@ -356,10 +356,11 @@ services:
     environment: *backend-env
     volumes:
       - mibs:/data/mibs
-    # Le ping ICMP exige d'ouvrir des sockets bruts. NET_RAW seul suffit :
-    # inutile de donner tous les privilèges au conteneur.
-    cap_add:
-      - NET_RAW
+    # Le worker tourne sous l'uid 10001, pas root. Ce sysctl autorise son
+    # gid à ouvrir des sockets ICMP de type datagramme : le ping fonctionne
+    # sans CAP_NET_RAW, donc sans la moindre capacité supplémentaire.
+    sysctls:
+      net.ipv4.ping_group_range: "10001 10001"
     depends_on:
       timescaledb: {condition: service_healthy}
       redis: {condition: service_healthy}
@@ -368,7 +369,9 @@ services:
     image: ${SONDYX_REGISTRY}/sondyx-frontend:${SONDYX_VERSION}
     restart: unless-stopped
     ports:
-      - "${WEB_PORT:-80}:80"
+      # nginx écoute sur 8080 dans le conteneur : au-dessus de 1024, il se
+      # lie sans privilège et le processus maître n'est pas root.
+      - "${WEB_PORT:-80}:8080"
     depends_on:
       - api
 
@@ -621,6 +624,27 @@ RESTORE
     chmod +x "$repertoire/sondyx-backup.sh" "$repertoire/sondyx-restore.sh"
 }
 
+# Les services tournent désormais sous l'uid 10001 et non plus en root. Un
+# volume de MIB créé par une version antérieure appartient encore à root : le
+# conteneur refuserait de démarrer. On le réaligne une fois pour toutes, sans
+# rien supprimer.
+approprier_volume_mibs() {
+    local projet volume
+    projet="$(basename "$1")"
+    volume="${projet}_mibs"
+
+    docker volume inspect "$volume" >/dev/null 2>&1 || return 0
+    if docker run --rm -v "$volume:/v" --entrypoint sh alpine:3 \
+        -c '[ "$(stat -c %u /v)" = "10001" ]' >/dev/null 2>&1; then
+        return 0
+    fi
+
+    info "Volume des MIB : passage à l'utilisateur de service (uid 10001)."
+    docker run --rm -v "$volume:/v" --entrypoint sh alpine:3 \
+        -c 'chown -R 10001:10001 /v' >/dev/null \
+        || alerte "Reprise des droits du volume $volume impossible ; le dépôt de MIB risque d'échouer."
+}
+
 planifier_sauvegarde() {
     local repertoire="$1" heure
     confirmer "sauvegarde_auto" "Programmer une sauvegarde quotidienne" "o" || return 0
@@ -749,6 +773,7 @@ if [ "$MODE_UPDATE" = "1" ]; then
     else
         docker compose pull
     fi
+    approprier_volume_mibs "$REPERTOIRE"
     docker compose up -d
     attendre_demarrage "$REPERTOIRE" || true
 
@@ -816,6 +841,7 @@ if [ "$MODE_LOCAL" = "1" ]; then
 else
     docker compose pull
 fi
+approprier_volume_mibs "$REPERTOIRE"
 docker compose up -d
 
 if attendre_demarrage "$REPERTOIRE"; then
