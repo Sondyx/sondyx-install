@@ -18,12 +18,25 @@
 #
 set -euo pipefail
 
-VERSION_SCRIPT="1.0"
+VERSION_SCRIPT="1.1"
+PROJET="sondyx"
+SOUS_RESEAU="172.20.0.0/16"
 #: Répertoire du script, pour retrouver les sources en mode --local.
 SOURCES="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REGISTRY_DEFAUT="ghcr.io/sondyx"
 VERSION_DEFAUT="latest"
 REPERTOIRE_DEFAUT="/opt/sondyx"
+#: Compose identifie un déploiement par son NOM DE PROJET, pas par son
+#: répertoire. Deux installations qui le partagent se recouvrent : la
+#: seconde adopte les conteneurs de la première et les redémarre avec ses
+#: propres secrets. D'où un nom réglable, et repris dans le .env pour que
+#: toute commande « docker compose » lancée là vise bien ce déploiement.
+PROJET_DEFAUT="sondyx"
+#: Premier /16 essayé pour le réseau Docker. Il est figé une fois choisi :
+#: la supervision de la machine hôte vise l'adresse de passerelle, sur
+#: laquelle son agent SNMP écoute. Laissée au choix de Docker, elle change
+#: dès que le réseau est recréé et les sondes visant l'hôte tombent.
+SOUS_RESEAU_DEFAUT="172.20.0.0/16"
 PORT_WEB_DEFAUT="80"
 PORT_DB_DEFAUT="5432"
 FUSEAU_DEFAUT="Europe/Paris"
@@ -102,11 +115,14 @@ confirmer() {
 secret_hex() { openssl rand -hex 32; }
 
 volume_donnees_existe() {
-    docker volume inspect sondyx_pgdata >/dev/null 2>&1
+    docker volume inspect "${PROJET}_pgdata" >/dev/null 2>&1
 }
 
 lire_secret() {
     # lire_secret <fichier .env> <clé>
+    # Fichier absent : rien à lire, et surtout pas d'erreur — la fonction est
+    # appelée avant qu'une installation existe.
+    [ -f "$1" ] || return 0
     sed -n "s/^$2=//p" "$1" | head -1
 }
 
@@ -126,11 +142,16 @@ reprendre_secrets_existants() {
     volume_donnees_existe || return 0
 
     titre "Données existantes détectées"
-    alerte "Le volume « sondyx_pgdata » existe déjà sur cette machine."
+    alerte "Le volume « ${PROJET}_pgdata » existe déjà sur cette machine."
     info "Ses données ne sont lisibles qu'avec les secrets d'origine."
 
+    # Candidats limités aux répertoires d'installation. Le .env du dossier
+    # de sources appartient à une instance de développement, pas au volume
+    # qu'on cherche à rouvrir : le proposer conduit à installer avec le mot
+    # de passe d'une autre base, et l'API boucle ensuite sur « password
+    # authentication failed » sans que rien ne dise pourquoi.
     local defaut=""
-    for candidat in "$REPERTOIRE/.env" /opt/sondyx/.env "$SOURCES/.env"; do
+    for candidat in "$REPERTOIRE/.env" /opt/sondyx/.env; do
         [ -f "$candidat" ] && { defaut="$candidat"; break; }
     done
 
@@ -141,7 +162,7 @@ reprendre_secrets_existants() {
     if [ -z "$chemin" ] || [ ! -f "$chemin" ]; then
         echec "Fichier introuvable. Retrouvez le .env d'origine, ou supprimez
    définitivement les données existantes avant de réinstaller :
-     docker volume rm sondyx_pgdata sondyx_mibs"
+     docker volume rm ${PROJET}_pgdata ${PROJET}_mibs"
     fi
 
     local repris=""
@@ -246,6 +267,34 @@ verifier_espace_disque() {
     fi
 }
 
+sous_reseau_occupe() {
+    # Les sous-réseaux sont rassemblés avant d'être filtrés : un « grep -q »
+    # en bout de tube sort dès la première correspondance, ce qui casse le
+    # tube en amont — et sous « set -o pipefail », la fonction rendrait un
+    # échec, donc « libre », pour un sous-réseau justement occupé.
+    local subnets
+    subnets="$(docker network ls -q | while read -r reseau; do
+        docker network inspect "$reseau" \
+            --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null
+    done)"
+    printf '%s\n' "$subnets" | grep -qx -- "$1"
+}
+
+premier_sous_reseau_libre() {
+    # Deux déploiements sur la même machine ne peuvent pas partager un
+    # sous-réseau : Docker refuse de créer le second réseau. On décale plutôt
+    # que d'échouer, comme on décale un port déjà pris.
+    local base="${1%%.*}" second
+    second="$(printf '%s' "$1" | cut -d. -f2)"
+    local essai
+    for _ in $(seq 0 15); do
+        essai="$base.$second.0.0/16"
+        sous_reseau_occupe "$essai" || { printf '%s\n' "$essai"; return 0; }
+        second=$((second + 1))
+    done
+    printf '%s\n' "$1"
+}
+
 port_occupe() {
     # Vrai si un processus écoute déjà sur ce port.
     if command -v ss >/dev/null; then
@@ -278,6 +327,14 @@ verifier_port() {
         return
     fi
 
+    # Reconfiguration d'une installation en service : le port est occupé par
+    # elle-même. Le déplacer parce qu'on le retrouve pris ferait changer
+    # d'adresse à chaque passage du script, sans que personne l'ait demandé.
+    if [ "$port" = "$(lire_secret "$REPERTOIRE/.env" "$4")" ]; then
+        printf '%s\n' "$port"
+        return
+    fi
+
     alerte "Le port $port ($libelle) est déjà utilisé sur cette machine." >&2
     demander "$cle" "Port pour $libelle" "$(premier_port_libre "$port")"
 }
@@ -292,13 +349,18 @@ ecrire_compose() {
 # Fichier généré par install.sh — les modifications manuelles seront écrasées
 # à la prochaine mise à jour. Pour personnaliser, utilisez un fichier
 # docker-compose.override.yml à côté de celui-ci.
-name: sondyx
+name: SONDYX_NOM_PROJET
 
-# Environnement commun à l'api et au worker : une ancre plutôt qu'un
+# Environnement commun aux services applicatifs : une ancre plutôt qu'un
 # copier-coller, pour qu'une variable ajoutée ne soit pas oubliée d'un côté.
+#
+# COLLECTE_INTEGREE : l'API relève les sondes elle-même. Le conteneur worker
+# d'autrefois coûtait une pile Python complète — 94 Mo mesurés, quand l'API
+# par-dessus n'en ajoute que 17. Un verrou consultatif PostgreSQL garantit
+# qu'un seul processus collecte, même si un worker traîne encore.
 x-backend-env: &backend-env
+  COLLECTE_INTEGREE: ${COLLECTE_INTEGREE:-true}
   DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER}:${POSTGRES_PASSWORD}@timescaledb:5432/${POSTGRES_DB}
-  REDIS_URL: redis://redis:6379/0
   JWT_SECRET: ${JWT_SECRET}
   JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-720}
   FERNET_KEY: ${FERNET_KEY}
@@ -329,15 +391,7 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
-
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 5s
-      timeout: 5s
-      retries: 10
+    security_opt: [no-new-privileges:true]
 
   api:
     image: ${SONDYX_REGISTRY}/sondyx-api:${SONDYX_VERSION}
@@ -345,35 +399,28 @@ services:
     environment: *backend-env
     volumes:
       - mibs:/data/mibs
-    depends_on:
-      timescaledb: {condition: service_healthy}
-      redis: {condition: service_healthy}
-
-  worker:
-    image: ${SONDYX_REGISTRY}/sondyx-api:${SONDYX_VERSION}
-    restart: unless-stopped
-    command: ["python", "-m", "app.worker_main"]
-    environment: *backend-env
-    volumes:
-      - mibs:/data/mibs
-    # Le worker tourne sous l'uid 10001, pas root. Ce sysctl autorise son
-    # gid à ouvrir des sockets ICMP de type datagramme : le ping fonctionne
-    # sans CAP_NET_RAW, donc sans la moindre capacité supplémentaire.
+    # Le service tourne sous l'uid 10001, pas root. Ce sysctl autorise son
+    # gid à ouvrir des sockets ICMP de type datagramme : le ping du balayage
+    # réseau et des sondes fonctionne sans CAP_NET_RAW.
     sysctls:
       net.ipv4.ping_group_range: "10001 10001"
+    ports:
+      # L'API sert aussi l'interface : un seul port, un conteneur de moins.
+      - "${WEB_PORT:-80}:8000"
     depends_on:
       timescaledb: {condition: service_healthy}
-      redis: {condition: service_healthy}
+    security_opt: [no-new-privileges:true]
 
-  frontend:
-    image: ${SONDYX_REGISTRY}/sondyx-frontend:${SONDYX_VERSION}
-    restart: unless-stopped
-    ports:
-      # nginx écoute sur 8080 dans le conteneur : au-dessus de 1024, il se
-      # lie sans privilège et le processus maître n'est pas root.
-      - "${WEB_PORT:-80}:8080"
-    depends_on:
-      - api
+networks:
+  # Sous-réseau figé. Une supervision surveille volontiers la machine hôte
+  # elle-même, par l'adresse de passerelle du réseau Docker : l'agent SNMP
+  # de l'hôte est configuré pour écouter sur cette adresse-là. Laissée au
+  # choix de Docker, elle change dès que le réseau est recréé, et toutes les
+  # sondes visant l'hôte tombent sans que rien n'ait été modifié.
+  default:
+    ipam:
+      config:
+        - subnet: SONDYX_SOUS_RESEAU
 
 volumes:
   # Nommés : un « docker compose down » sans -v ne perd jamais rien.
@@ -381,21 +428,38 @@ volumes:
   mibs:
 COMPOSE
 
-    if [ "$MODE_LOCAL" = "1" ]; then
+    # Le nom du projet est posé après coup : le corps du compose est écrit
+    # littéralement, sans quoi bash développerait ${POSTGRES_USER} et les
+    # autres à l'écriture.
+    sed -i "s/^name: SONDYX_NOM_PROJET$/name: $PROJET/;\
+            s|SONDYX_SOUS_RESEAU|$SOUS_RESEAU|" "$fichier"
+
+    local surcharge
+    surcharge="$(dirname "$fichier")/docker-compose.override.yml"
+
+    if [ "$MODE_LOCAL" != "1" ]; then
+        # Retour au registre après un passage en --local : la surcharge
+        # ferait reconstruire depuis des sources qui ne sont peut-être plus
+        # là, et masquerait l'image qu'on vient de tirer. On ne retire que
+        # la nôtre — l'utilisateur a le droit d'en avoir écrit une, le
+        # compose l'y invite même.
+        if [ -f "$surcharge" ] && head -n 1 "$surcharge" | grep -q "Généré par install.sh --local"; then
+            info "Suppression de la surcharge de construction locale."
+            rm -f "$surcharge"
+        fi
+    else
         # En développement, on construit depuis les sources plutôt que de
         # tirer des images qui n'existent pas encore sur le registre.
         [ -d "$SOURCES/backend" ] || echec "--local exige les sources à côté du script"
+        # L'image contient l'interface : le Dockerfile du backend construit
+        # le frontend et l'embarque, d'où le contexte à la racine.
         # Chemins absolus : le build a lieu depuis le répertoire
         # d'installation, où les sources ne se trouvent pas.
-        cat > "$(dirname "$fichier")/docker-compose.override.yml" <<OVERRIDE
+        cat > "$surcharge" <<OVERRIDE
 # Généré par install.sh --local : construit les images depuis les sources.
 services:
   api:
-    build: {context: $SOURCES/backend}
-  worker:
-    build: {context: $SOURCES/backend}
-  frontend:
-    build: {context: $SOURCES/frontend}
+    build: {context: $SOURCES, dockerfile: backend/Dockerfile}
 OVERRIDE
     fi
 }
@@ -411,6 +475,7 @@ ecrire_env() {
 # Ce fichier contient des secrets. Permissions 600, à ne jamais versionner.
 
 # --- Images ---
+COMPOSE_PROJECT_NAME=$PROJET
 SONDYX_REGISTRY=$REGISTRY
 SONDYX_VERSION=$VERSION
 
@@ -506,7 +571,7 @@ docker compose exec -T timescaledb \
     pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB" > "$TEMPO/base.dump"
 
 echo "[2/4] MIB importées…"
-docker run --rm -v sondyx_mibs:/donnees:ro -v "$TEMPO":/sortie alpine:3 \
+docker run --rm -v "${COMPOSE_PROJECT_NAME:-sondyx}_mibs":/donnees:ro -v "$TEMPO":/sortie alpine:3 \
     tar czf /sortie/mibs.tar.gz -C /donnees . 2>/dev/null
 
 echo "[3/4] Configuration et secrets…"
@@ -543,7 +608,7 @@ BACKUP
 #
 # Restauration d'une sauvegarde Sondyx.
 #
-#   ./sondyx-restore.sh sauvegardes/sondyx-20260828-120000.tar.gz
+#   ./sondyx-restore.sh [--yes] sauvegardes/sondyx-20260828-120000.tar.gz
 #
 # Écrase la base et les MIB actuelles. Le .env de l'archive n'est PAS remis
 # en place automatiquement : sur une machine où l'installation tourne déjà,
@@ -552,8 +617,27 @@ BACKUP
 #
 set -euo pipefail
 
-ARCHIVE="${1:-}"
-[ -f "$ARCHIVE" ] || { echo "Usage : $0 <archive.tar.gz>" >&2; exit 1; }
+# --yes : sans question. Une restauration est justement ce qu'on veut
+# pouvoir scripter — reconstruction d'une machine, bascule sur un autre
+# hôte, vérification périodique qu'une sauvegarde se relit vraiment. Sans
+# cette option, le script attend indéfiniment une réponse que personne ne
+# tape.
+SANS_QUESTION=0
+ARCHIVE=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --yes|-y) SANS_QUESTION=1; shift ;;
+        *)        ARCHIVE="$1"; shift ;;
+    esac
+done
+[ -f "$ARCHIVE" ] || { echo "Usage : $0 [--yes] <archive.tar.gz>" >&2; exit 1; }
+
+repondre() {
+    # repondre <question> <réponse par défaut en mode --yes>
+    local reponse
+    if [ "$SANS_QUESTION" = "1" ]; then reponse="$2"; else read -r -p "$1" reponse; fi
+    [[ "$reponse" =~ ^[oOyY] ]]
+}
 
 cd "$(dirname "$(readlink -f "$0")")"
 set -a
@@ -582,18 +666,21 @@ if [ "$CLE_ARCHIVE" != "${FERNET_KEY:-}" ]; then
     echo "Les identifiants SNMP et WinRM restaurés seraient illisibles."
     echo "Reprenez FERNET_KEY depuis l'archive dans votre .env avant de continuer :"
     echo "  tar xzOf $ARCHIVE env | grep FERNET_KEY"
-    read -r -p "Continuer quand même ? (o/N) " reponse
-    [[ "$reponse" =~ ^[oOyY] ]] || exit 1
+    # En mode --yes, on refuse : restaurer avec la mauvaise clé produit une
+    # base complète dont aucun identifiant ne se déchiffre, et personne n'est
+    # là pour lire l'avertissement.
+    repondre "Continuer quand même ? (o/N) " "n" || exit 1
 fi
 
 echo
-read -r -p "Écraser la base et les MIB actuelles ? (o/N) " reponse
-[[ "$reponse" =~ ^[oOyY] ]] || { echo "Annulé."; exit 0; }
+repondre "Écraser la base et les MIB actuelles ? (o/N) " "o" || { echo "Annulé."; exit 0; }
 
-echo "[1/5] Arrêt de l'API et du worker…"
-# La base reste debout : c'est elle qui reçoit la restauration. Les arrêter
-# libère aussi les connexions, sans quoi la base ne peut pas être recréée.
-docker compose stop api worker
+echo "[1/5] Arrêt de l'application…"
+# La base reste debout : c'est elle qui reçoit la restauration. Arrêter
+# l'API libère aussi ses connexions, sans quoi la base ne peut pas être
+# recréée. « worker » n'existe plus par défaut, d'où le || true.
+docker compose stop api
+docker compose stop worker 2>/dev/null || true
 
 psql_admin() { docker compose exec -T timescaledb psql -q -U "$POSTGRES_USER" "$@"; }
 
@@ -613,7 +700,7 @@ docker compose exec -T timescaledb \
 psql_admin -d "$POSTGRES_DB" -c "SELECT timescaledb_post_restore()"
 
 echo "[4/5] MIB importées…"
-docker run --rm -v sondyx_mibs:/donnees -v "$TEMPO":/entree alpine:3 \
+docker run --rm -v "${COMPOSE_PROJECT_NAME:-sondyx}_mibs":/donnees -v "$TEMPO":/entree alpine:3 \
     sh -c 'rm -rf /donnees/* && tar xzf /entree/mibs.tar.gz -C /donnees'
 
 echo "[5/5] Redémarrage…"
@@ -673,7 +760,7 @@ attendre_demarrage() {
     info "Attente du démarrage (jusqu'à 180 s)…"
     while [ $tentative -lt 90 ]; do
         if docker compose -f "$repertoire/docker-compose.yml" --env-file "$repertoire/.env" \
-             exec -T api python -c "import urllib.request as u; u.urlopen('http://localhost:8000/health/ready')" \
+             exec -T api python -c "import urllib.request as u; u.urlopen('http://localhost:8000/api/health/ready')" \
              >/dev/null 2>&1; then
             ok "Application prête"
             return 0
@@ -682,6 +769,28 @@ attendre_demarrage() {
         sleep 2
     done
     alerte "L'application n'a pas répondu dans le délai imparti."
+
+    # Les deux causes qui reviennent, et que les journaux disent clairement :
+    # sans ce tri, l'exploitant lit deux cents lignes pour trouver la ligne
+    # qui compte.
+    local journaux
+    journaux="$(docker compose -f "$repertoire/docker-compose.yml" \
+        --env-file "$repertoire/.env" logs --tail 200 api 2>/dev/null || true)"
+
+    if printf '%s' "$journaux" | grep -q "password authentication failed"; then
+        echec "PostgreSQL refuse le mot de passe.
+   Le volume « ${PROJET}_pgdata » a été créé avec un autre POSTGRES_PASSWORD
+   que celui du .env : PostgreSQL fixe ce mot de passe à la création et
+   ignore la variable ensuite.
+   Reprenez le .env d'origine, ou supprimez définitivement les données :
+     docker volume rm ${PROJET}_pgdata ${PROJET}_mibs"
+    fi
+    if printf '%s' "$journaux" | grep -qi "fernet\|InvalidToken"; then
+        echec "La clé Fernet ne correspond pas aux données chiffrées.
+   Reprenez le .env d'origine : sans lui, les identifiants SNMP et WinRM
+   enregistrés sont définitivement illisibles."
+    fi
+
     info "Diagnostic : cd $repertoire && docker compose logs api"
     return 1
 }
@@ -740,6 +849,9 @@ verifier_prerequis
 # --- Installation existante ---------------------------------------------
 titre "Répertoire d'installation"
 REPERTOIRE="$(demander "repertoire" "Répertoire d'installation" "$REPERTOIRE_DEFAUT")"
+PROJET="$(demander "projet" "Nom du projet Compose" "$PROJET_DEFAUT")"
+SOUS_RESEAU="$(demander "sous_reseau" "Sous-réseau Docker" \
+    "$(premier_sous_reseau_libre "$SOUS_RESEAU_DEFAUT")")"
 
 if [ -f "$REPERTOIRE/.env" ] && [ "$MODE_UPDATE" != "1" ]; then
     alerte "Une installation existe déjà dans $REPERTOIRE."
@@ -757,6 +869,14 @@ mkdir -p "$REPERTOIRE"
 
 # --- Mise à jour : rien à demander --------------------------------------
 if [ "$MODE_UPDATE" = "1" ]; then
+    # Le compose est réécrit : sans reprendre le sous-réseau en place, une
+    # mise à jour le ramènerait au défaut et déplacerait la passerelle. Toutes
+    # les sondes visant la machine hôte tomberaient, sans rien d'autre
+    # changé — c'est exactement la panne que le sous-réseau figé évite.
+    RESEAU_EN_PLACE="$(sed -n 's/^ *- subnet: *//p' "$REPERTOIRE/docker-compose.yml" 2>/dev/null | head -1)"
+    [ -n "$RESEAU_EN_PLACE" ] && SOUS_RESEAU="$RESEAU_EN_PLACE"
+    PROJET_EN_PLACE="$(sed -n 's/^name: *//p' "$REPERTOIRE/docker-compose.yml" 2>/dev/null | head -1)"
+    [ -n "$PROJET_EN_PLACE" ] && PROJET="$PROJET_EN_PLACE"
     titre "Mise à jour"
     [ -f "$REPERTOIRE/.env" ] || echec "Aucune installation dans $REPERTOIRE"
 
@@ -774,7 +894,12 @@ if [ "$MODE_UPDATE" = "1" ]; then
         docker compose pull
     fi
     approprier_volume_mibs "$REPERTOIRE"
-    docker compose up -d
+    # --remove-orphans : une installation antérieure portait un conteneur
+    # redis, un frontend et un worker, que le compose ne décrit plus. Sans
+    # cela ils survivraient à la mise à jour — invisibles pour « up -d »,
+    # bien réels dans la mémoire, et le vieux frontend continuerait de
+    # servir une interface figée devant une API à jour.
+    docker compose up -d --remove-orphans
     attendre_demarrage "$REPERTOIRE" || true
 
     titre "Mise à jour terminée"
@@ -786,12 +911,17 @@ fi
 # --- Questions ------------------------------------------------------------
 titre "Configuration"
 
-PORT_WEB="$(demander "port_web" "Port web" "$PORT_WEB_DEFAUT")"
-PORT_WEB="$(verifier_port "port_web_libre" "$PORT_WEB" "interface web")"
+# Reconfiguration : les valeurs proposées sont celles en service, pas les
+# valeurs d'usine. Repartir des défauts déplacerait l'installation à chaque
+# passage du script.
+PORT_WEB_ACTUEL="$(lire_secret "$REPERTOIRE/.env" WEB_PORT)"
+PORT_DB_ACTUEL="$(lire_secret "$REPERTOIRE/.env" DB_PORT)"
+PORT_WEB="$(demander "port_web" "Port web" "${PORT_WEB_ACTUEL:-$PORT_WEB_DEFAUT}")"
+PORT_WEB="$(verifier_port "port_web_libre" "$PORT_WEB" "interface web" WEB_PORT)"
 
 # PostgreSQL n'est exposé que sur la boucle locale, mais le port doit tout de
 # même être libre : une base déjà installée sur la machine l'occupe souvent.
-PORT_DB="$(verifier_port "port_db" "$PORT_DB_DEFAUT" "base de données")"
+PORT_DB="$(verifier_port "port_db" "${PORT_DB_ACTUEL:-$PORT_DB_DEFAUT}" "base de données" DB_PORT)"
 
 FUSEAU="$(demander "fuseau" "Fuseau horaire" "$FUSEAU_DEFAUT")"
 RETENTION="$(demander "retention" "Rétention de l'historique, en jours" "$RETENTION_DEFAUT")"
@@ -842,7 +972,7 @@ else
     docker compose pull
 fi
 approprier_volume_mibs "$REPERTOIRE"
-docker compose up -d
+docker compose up -d --remove-orphans
 
 if attendre_demarrage "$REPERTOIRE"; then
     effacer_mot_de_passe_admin "$REPERTOIRE/.env"

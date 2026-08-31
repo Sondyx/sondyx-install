@@ -12,6 +12,23 @@ défaut, génère seul les secrets, écrit le `docker-compose.yml` et démarre
 l'application. Aucun code source n'est téléchargé : les images sont déjà
 construites.
 
+## Ce qui est déployé
+
+Deux conteneurs, et rien d'autre :
+
+| | |
+|---|---|
+| `api` | API REST, interface web et collecte des sondes |
+| `timescaledb` | mesures, agrégats, compression et rétention |
+
+L'interface n'a pas de conteneur propre : elle est embarquée dans l'image de
+l'API. La collecte non plus : elle tourne dans le même processus, un
+conteneur `worker` séparé payant une seconde fois la pile Python entière.
+
+Une installation faite par une version antérieure de ce script portait
+jusqu'à cinq conteneurs, dont un `redis` et un `frontend` devenus inutiles.
+`--update` les retire.
+
 ## Prérequis
 
 - Debian, Ubuntu ou RHEL — architecture x86_64 ou arm64
