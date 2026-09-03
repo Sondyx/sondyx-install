@@ -12,6 +12,32 @@ défaut, génère seul les secrets, écrit le `docker-compose.yml` et démarre
 l'application. Aucun code source n'est téléchargé : les images sont déjà
 construites.
 
+## Sans le script, avec Docker Compose seul
+
+`install.sh` n'est pas une dépendance : il apporte la vérification des
+prérequis, le contrôle des ports et les scripts de sauvegarde. Un déploiement
+à la main tient en quatre commandes.
+
+```bash
+curl -fsSLO https://get.sondyx.com/docker-compose.images.yml
+curl -fsSLO https://get.sondyx.com/generer-env.sh
+chmod +x generer-env.sh && ./generer-env.sh
+docker compose -f docker-compose.images.yml up -d
+```
+
+`generer-env.sh` écrit un `.env` en permissions 600 et affiche le mot de
+passe du compte initial. Il refuse d'écraser un fichier existant :
+régénérer `FERNET_KEY` rendrait définitivement illisibles les identifiants
+SNMP et WinRM déjà chiffrés. **Sauvegardez ce `.env` hors de la machine.**
+
+Sur un NAS Synology, Container Manager ne lit pas de fichier `.env` :
+`docker-compose.synology.yml` porte les valeurs en clair, à remplacer avant
+de créer le projet.
+
+Mise à jour : `docker compose -f docker-compose.images.yml pull` puis
+`up -d`. Les migrations s'appliquent au démarrage. N'ajoutez jamais `-v` à
+un `docker compose down` : cela supprime les volumes, donc les mesures.
+
 ## Ce qui est déployé
 
 Deux conteneurs, et rien d'autre :

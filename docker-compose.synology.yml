@@ -1,0 +1,89 @@
+# Sondyx — déploiement sur Synology (Container Manager).
+#
+# Container Manager ne lit pas de fichier .env : les valeurs sont donc
+# écrites directement ici. REMPLACEZ LES QUATRE VALEURS marquées « À
+# MODIFIER » avant de créer le projet.
+#
+# Engendrez les secrets sur votre poste, pas à la main :
+#
+#   openssl rand -hex 24
+#   openssl rand -hex 32
+#   python3 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())"
+#
+# FERNET_KEY n'est PAS une chaîne quelconque : 32 octets en base64 url-safe,
+# ce que produit exactement la troisième commande. Une valeur arbitraire
+# laisse Sondyx démarrer, puis échouer au premier identifiant SNMP chiffré.
+#
+# CONSERVEZ CE FICHIER HORS DU NAS. Sans FERNET_KEY, les identifiants SNMP
+# et WinRM enregistrés deviennent définitivement illisibles. POSTGRES_PASSWORD
+# ne peut plus être changé une fois le volume créé.
+
+name: sondyx
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sondyx
+      POSTGRES_PASSWORD: REMPLACEZ_MOI_MOT_DE_PASSE_BASE   # À MODIFIER
+      POSTGRES_DB: sondyx
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Aucun port publié : la base reste inaccessible depuis le réseau.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sondyx -d sondyx"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  api:
+    image: ghcr.io/sondyx/sondyx-api:latest
+    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql+asyncpg://sondyx:REMPLACEZ_MOI_MOT_DE_PASSE_BASE@timescaledb:5432/sondyx   # À MODIFIER (même valeur que ci-dessus)
+      JWT_SECRET: REMPLACEZ_MOI_SECRET_JWT                 # À MODIFIER
+      FERNET_KEY: REMPLACEZ_MOI_CLE_FERNET                 # À MODIFIER
+      JWT_EXPIRE_MINUTES: "720"
+      ADMIN_USERNAME: admin
+      # Compte créé au tout premier démarrage seulement, base vierge.
+      # Videz cette ligne après la première connexion.
+      ADMIN_PASSWORD: REMPLACEZ_MOI_MOT_DE_PASSE_ADMIN     # À MODIFIER
+      # Sondes WinRM : fermées par défaut. Elles exécutent du code sur la
+      # machine distante ; passez à "true" en connaissance de cause.
+      WINRM_ENABLED: "false"
+      ENV: production
+      # L'API relève les sondes elle-même : un conteneur au lieu de deux,
+      # et 94 Mo de moins sur un NAS qui n'en a pas à revendre.
+      COLLECTE_INTEGREE: "true"
+    volumes:
+      - mibs:/data/mibs
+    # Autorise le service à ouvrir des sockets ICMP sans être root. Si
+    # Container Manager refuse ce réglage, retirez ces deux lignes : tout
+    # fonctionnera sauf les sondes ping et le balayage réseau.
+    sysctls:
+      net.ipv4.ping_group_range: "10001 10001"
+    ports:
+      # 8080 sur le NAS : DSM occupe deja 80, 443, 5000 et 5001. L'API sert
+      # aussi l'interface, il n'y a donc qu'un seul port a publier.
+      - "8080:8000"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+
+networks:
+  # Sous-réseau figé. Une supervision surveille volontiers la machine hôte
+  # elle-même, par l'adresse de passerelle du réseau Docker : l'agent SNMP
+  # de l'hôte est configuré pour écouter sur cette adresse-là. Laissée au
+  # choix de Docker, elle change dès que le réseau est recréé, et toutes les
+  # sondes visant l'hôte tombent sans que rien n'ait été modifié.
+  # À changer si 172.20.0.0/16 est déjà pris sur votre machine.
+  default:
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16
+
+volumes:
+  # Nommés : arrêter le projet ne perd jamais les données.
+  pgdata:
+  mibs:

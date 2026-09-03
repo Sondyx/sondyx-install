@@ -1,0 +1,127 @@
+# Déploiement à partir des images publiées, sans install.sh.
+#
+#   curl -fsSLO https://get.sondyx.com/docker-compose.images.yml
+#   ./generer-env.sh            # ou écrire .env à la main, voir plus bas
+#   docker compose -f docker-compose.images.yml up -d
+#
+# Trois secrets sont attendus dans un fichier .env voisin. FERNET_KEY n'est
+# pas une chaîne quelconque : 32 octets en base64 url-safe. Une valeur
+# arbitraire laisse l'application démarrer, puis échouer au premier
+# identifiant chiffré.
+#
+#   POSTGRES_PASSWORD=$(openssl rand -hex 24)
+#   JWT_SECRET=$(openssl rand -hex 32)
+#   FERNET_KEY=$(python3 -c "import base64,secrets; print(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())")
+#   ADMIN_PASSWORD=...    # compte créé au tout premier démarrage seulement
+#
+# Sauvegardez ce .env hors de la machine : sans FERNET_KEY, les identifiants
+# SNMP et WinRM stockés deviennent définitivement illisibles.
+#
+# ATTENTION si une installation Sondyx existe déjà sur cette machine :
+# Compose identifie un déploiement par son NOM DE PROJET, pas par le
+# répertoire. Lancer ce fichier depuis un autre dossier avec le même nom
+# adopte les conteneurs et les volumes existants, et leur applique CE .env —
+# donc d'autres secrets. Pour un second déploiement côte à côte, changez le
+# nom :
+#
+#   COMPOSE_PROJECT_NAME=sondyx-essai SONDYX_SOUS_RESEAU=172.21.0.0/16 \
+#     WEB_PORT=8081 docker compose -f docker-compose.images.yml up -d
+#
+# Le sous-réseau et le port web doivent changer eux aussi : deux réseaux
+# Docker ne peuvent pas se partager le même bloc d'adresses, ni deux
+# conteneurs le même port. La base ne publie rien, elle n'entre pas en
+# conflit.
+
+name: ${COMPOSE_PROJECT_NAME:-sondyx}
+
+# COLLECTE_INTEGREE : l'API tient l'ordonnanceur elle-même, et le conteneur
+# worker n'est plus démarré — il coûtait une pile Python complète (94 Mo
+# mesurés ; l'API par-dessus n'en ajoute que 17). Pour rendre la collecte à
+# un worker séparé, de sorte qu'un redémarrage de l'API ne l'interrompe pas :
+#
+#   COLLECTE_INTEGREE=false docker compose --profile collecte-separee up -d
+#
+# Un verrou consultatif PostgreSQL garantit de toute façon qu'un seul
+# processus relève les sondes, quoi qu'on démarre.
+x-backend-env: &backend-env
+  COLLECTE_INTEGREE: ${COLLECTE_INTEGREE:-true}
+  DATABASE_URL: postgresql+asyncpg://sondyx:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD manquant}@timescaledb:5432/sondyx
+  JWT_SECRET: ${JWT_SECRET:?JWT_SECRET manquant}
+  FERNET_KEY: ${FERNET_KEY:?FERNET_KEY manquant}
+  JWT_EXPIRE_MINUTES: ${JWT_EXPIRE_MINUTES:-720}
+  ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+  ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+  WINRM_ENABLED: ${WINRM_ENABLED:-false}
+  ENV: production
+
+services:
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sondyx
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD manquant}
+      POSTGRES_DB: sondyx
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    # Aucun port publié : la base n'est jamais joignable de l'extérieur.
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sondyx -d sondyx"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    security_opt: [no-new-privileges:true]
+
+  api:
+    image: ghcr.io/sondyx/sondyx-api:${SONDYX_VERSION:-latest}
+    restart: unless-stopped
+    environment: *backend-env
+    volumes:
+      - mibs:/data/mibs
+    # Le service tourne sous l'uid 10001, pas root. Ce sysctl autorise son
+    # gid à ouvrir des sockets ICMP de type datagramme : le ping fonctionne
+    # sans CAP_NET_RAW. Sans lui, le balayage réseau ne trouverait que les
+    # hôtes déjà dans la table ARP, et les sondes ping échoueraient.
+    sysctls:
+      net.ipv4.ping_group_range: "10001 10001"
+    ports:
+      # L'API sert aussi l'interface : un seul port, un conteneur de moins.
+      - "${WEB_PORT:-80}:8000"
+    depends_on:
+      timescaledb: {condition: service_healthy}
+    security_opt: [no-new-privileges:true]
+
+  worker:
+    # Démarré seulement avec --profile collecte-separee (voir plus haut).
+    profiles: ["collecte-separee"]
+    image: ghcr.io/sondyx/sondyx-api:${SONDYX_VERSION:-latest}
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker_main"]
+    environment: *backend-env
+    volumes:
+      - mibs:/data/mibs
+    # Autorise le gid du service à ouvrir des sockets ICMP de type
+    # datagramme. Sans cela, les sondes ping échouent — le worker ne tourne
+    # pas en root et n'a aucune capacité ajoutée.
+    sysctls:
+      net.ipv4.ping_group_range: "10001 10001"
+    depends_on:
+      timescaledb: {condition: service_healthy}
+    security_opt: [no-new-privileges:true]
+
+networks:
+  # Sous-réseau figé. Une supervision surveille volontiers la machine hôte
+  # elle-même, par l'adresse de passerelle du réseau Docker : l'agent SNMP
+  # de l'hôte est configuré pour écouter sur cette adresse-là. Laissée au
+  # choix de Docker, elle change dès que le réseau est recréé, et toutes les
+  # sondes visant l'hôte tombent sans que rien n'ait été modifié.
+  # À changer si 172.20.0.0/16 est déjà pris sur votre machine.
+  default:
+    ipam:
+      config:
+        - subnet: ${SONDYX_SOUS_RESEAU:-172.20.0.0/16}
+
+volumes:
+  # Nommés : un « docker compose down » sans -v ne perd jamais rien.
+  pgdata:
+  mibs:
