@@ -268,16 +268,39 @@ verifier_espace_disque() {
 }
 
 sous_reseau_occupe() {
-    # Les sous-réseaux sont rassemblés avant d'être filtrés : un « grep -q »
-    # en bout de tube sort dès la première correspondance, ce qui casse le
-    # tube en amont — et sous « set -o pipefail », la fonction rendrait un
-    # échec, donc « libre », pour un sous-réseau justement occupé.
+    # Vrai si un réseau Docker recouvre ce bloc, même partiellement : Docker
+    # refuse « Pool overlaps with other one on this address space » dès qu'il
+    # y a intersection, pas seulement à l'identique. Un 172.20.1.0/24 déjà
+    # posé interdit donc tout autant 172.20.0.0/16.
+    #
+    # Les sous-réseaux sont rassemblés avant d'être filtrés : un filtre qui
+    # sort dès la première correspondance casserait le tube en amont — et
+    # sous « set -o pipefail », la fonction rendrait un échec, donc
+    # « libre », pour un sous-réseau justement occupé.
     local subnets
     subnets="$(docker network ls -q | while read -r reseau; do
         docker network inspect "$reseau" \
-            --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' 2>/dev/null
+            --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' 2>/dev/null
     done)"
-    printf '%s\n' "$subnets" | grep -qx -- "$1"
+    printf '%s\n' "$subnets" | awk -v vise="$1" '
+        function entier(ip,   o) {
+            split(ip, o, ".")
+            return ((o[1] * 256 + o[2]) * 256 + o[3]) * 256 + o[4]
+        }
+        # Deux blocs se recouvrent dès que leurs adresses coïncident sur le
+        # plus court de leurs deux préfixes. Comparé par division plutôt que
+        # par « et » binaire : awk ne le connaît pas partout.
+        function recouvre(a, la, b, lb,   bits) {
+            bits = 2 ^ (32 - (la < lb ? la : lb))
+            return int(a / bits) == int(b / bits)
+        }
+        BEGIN { split(vise, v, "/"); cible = entier(v[1]); longueur = v[2] + 0 }
+        /\// {
+            split($1, p, "/")
+            if (recouvre(cible, longueur, entier(p[1]), p[2] + 0)) { pris = 1; exit }
+        }
+        END { exit pris ? 0 : 1 }
+    '
 }
 
 premier_sous_reseau_libre() {

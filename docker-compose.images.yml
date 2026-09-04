@@ -115,7 +115,17 @@ networks:
   # de l'hôte est configuré pour écouter sur cette adresse-là. Laissée au
   # choix de Docker, elle change dès que le réseau est recréé, et toutes les
   # sondes visant l'hôte tombent sans que rien n'ait été modifié.
-  # À changer si 172.20.0.0/16 est déjà pris sur votre machine.
+  #
+  # SI LA CRÉATION ÉCHOUE SUR « Pool overlaps with other one on this address
+  # space », c'est que cette plage est déjà prise sur la machine. Donnez-en
+  # une autre par SONDYX_SOUS_RESEAU — dans le .env, ou dans les variables
+  # d'environnement de Portainer :
+  #
+  #   SONDYX_SOUS_RESEAU=10.83.0.0/24
+  #
+  # Docker n'attribue jamais de plage en 10.x tout seul : un projet créé
+  # plus tard ne viendra pas la reprendre. Vérifiez seulement qu'elle ne
+  # recouvre pas votre réseau local.
   default:
     ipam:
       config:

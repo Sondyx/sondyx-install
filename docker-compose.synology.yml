@@ -77,11 +77,17 @@ networks:
   # de l'hôte est configuré pour écouter sur cette adresse-là. Laissée au
   # choix de Docker, elle change dès que le réseau est recréé, et toutes les
   # sondes visant l'hôte tombent sans que rien n'ait été modifié.
-  # À changer si 172.20.0.0/16 est déjà pris sur votre machine.
+  #
+  # SI LA CRÉATION ÉCHOUE SUR « Pool overlaps with other one on this address
+  # space », c'est que cette plage est déjà prise sur la machine : un autre
+  # projet Docker l'occupe. Mettez-en une autre ici — 10.83.0.0/24 par
+  # exemple, que Docker n'attribue jamais tout seul, donc qu'un projet créé
+  # plus tard ne viendra pas reprendre. Vérifiez seulement qu'elle ne
+  # recouvre pas votre réseau local.
   default:
     ipam:
       config:
-        - subnet: 172.20.0.0/16
+        - subnet: 172.20.0.0/16                            # À MODIFIER en cas de « Pool overlaps »
 
 volumes:
   # Nommés : arrêter le projet ne perd jamais les données.
